@@ -28,7 +28,7 @@
 | `python -m mikan.train.sft` | Unsloth | `--data`, `--task`, `--teacher-dir`, `--model`, `--targets teacher\|gold`, `--n-train`, `--epochs`, `--lr`, `--rank`, `--batch`, `--eval-batch`, `--max-seq`, `--load-in-4bit`, `--eval-limit`, `--seed`, `--out` |
 | `python -m mikan.train.grpo` | Unsloth | `--data`, `--task`, `--teacher-dir`, `--targets`, `--model`, `--adapter`, `--n-prompts`, `--prompt-offset`, `--steps`, `--num-generations`, `--prompts-per-step`, `--lr`, `--temperature`, `--max-completion`, `--eval-every`, `--eval-batch`, `--eval-limit`, `--out` |
 | `python -m mikan.train.kaggle_job push\|status\|pull\|bundle` | Kaggle CLI token | `--configs`, `--job`, `--runner sft\|teacher`, `--data`, `--dataset`, `--timeout-hours` |
-| `python -m mikan.publish_hf stage\|upload` | Hugging Face token | `--task banking77\|massive`, `--namespace`, `--allow-public` |
+| `python -m mikan.publish_hf stage\|upload` | Hugging Face token | `--task banking77\|massive`, `--namespace`, `--allow-public`, `--cards-only` |
 
 Named subsets accepted wherever a split is: `smoke` (first 50 val items), `pilot` (first 300 val items), and for
 MASSIVE `train_part1` / `train_part2` (the two halves of train).

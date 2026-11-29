@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use Mikan, please cite it as below."
+type: software
+title: "Mikan: distilling a narrow task into a small open model, judged by a pre-registered non-inferiority test"
+authors:
+  - name: "Mikan Research"
+    email: mikan.research@gmail.com
+    website: "https://huggingface.co/mikan-research"
+version: 0.1.0
+date-released: 2026-11-29
+license: Apache-2.0
+repository-code: "https://github.com/mikan-research/mikan"
+url: "https://huggingface.co/mikan-research"
+keywords:
+  - distillation
+  - small language models
+  - non-inferiority
+  - LoRA
+  - GRPO

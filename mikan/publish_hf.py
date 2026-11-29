@@ -4,6 +4,7 @@
     uv run --with huggingface_hub python -m mikan.publish_hf upload   # creates private repos, uploads
     uv run --with huggingface_hub python -m mikan.publish_hf stage --task massive   # MASSIVE adapters + dataset
     uv run --with huggingface_hub python -m mikan.publish_hf upload --task massive
+    uv run --with huggingface_hub python -m mikan.publish_hf upload --cards-only --allow-public   # cards only
 
 ``stage`` copies each kept adapter plus its run metadata into ``build/hf/<repo>/`` and
 writes a model card; the dataset repo gets the splits, teacher labels and every student
@@ -29,6 +30,7 @@ STAGE = REPO / "build" / "hf"
 DATASET = "banking77-distill"
 NAMESPACE = "mikan-research"
 CODE_URL = "https://github.com/mikan-research/mikan"
+DOCS_URL = f"{CODE_URL}/tree/master/docs"
 
 MODELS = {  # run name -> repo name
     "sft-qwen3-0.6b-teacher-full": "banking77-qwen3-0.6b-lora",
@@ -43,6 +45,31 @@ ADAPTER_FILES = ["adapter_config.json", "adapter_model.safetensors", "tokenizer.
 
 def pct(x: float) -> str:
     return f"{100 * x:.1f}"
+
+
+def model_index(repo: str, task_type: str, task_name: str, dataset: str, dataset_id: str, split: str,
+                metric: str, metric_name: str, value: float, config: str | None = None) -> str:
+    """``model-index`` front matter, so the Hub shows the golden result in the card's side panel."""
+    cfg = f"\n      config: {config}" if config else ""
+    return f"""model-index:
+- name: {repo}
+  results:
+  - task:
+      type: {task_type}
+      name: {task_name}
+    dataset:
+      name: {dataset}
+      type: {dataset_id}{cfg}
+      split: {split}
+    metrics:
+    - type: {metric}
+      value: {pct(value)}
+      name: {metric_name}
+"""
+
+
+def models_list(user: str, repos: list[str]) -> str:
+    return "\n".join(f"- [`{user}/{r}`](https://huggingface.co/{user}/{r})" for r in repos)
 
 
 def model_card(user: str, row: dict, teacher_acc: float) -> str:
@@ -63,13 +90,15 @@ tags:
 - distillation
 - intent-classification
 - banking77
----
+{model_index(MODELS[row['run']], 'text-classification', 'Intent classification', 'Banking77', 'PolyAI/banking77',
+             'test', 'accuracy', 'Accuracy', row['golden_accuracy'])}---
 
 # {base.split('/')[-1]} LoRA for Banking77 intent classification
 
 LoRA adapter for `{base}`, trained on {meta['n_train']:,} Banking77 training messages with {labels}.
 Part of [Mikan]({CODE_URL}), a pipeline that distils a large model's behaviour on one narrow task into a small
-model and tests non-inferiority with a pre-registered margin.
+model and tests non-inferiority with a pre-registered margin. Documentation: [docs]({DOCS_URL}).
+Training data and predictions: [`{user}/{DATASET}`](https://huggingface.co/datasets/{user}/{DATASET}).
 
 ## Results (Banking77 test split, 3,080 items, ground truth)
 
@@ -109,7 +138,7 @@ Banking77 (PolyAI, CC-BY-4.0): Casanueva et al., 2020, "Efficient Intent Detecti
 """
 
 
-def dataset_card(rows: list[dict], teacher_acc: float) -> str:
+def dataset_card(user: str, rows: list[dict], teacher_acc: float) -> str:
     table = "\n".join(f"| {r['run']} | {r['targets']} | {r['n_train']} | {pct(r['golden_accuracy'])}% | {r['decision']} |" for r in rows)
     return f"""---
 license: cc-by-4.0
@@ -142,6 +171,10 @@ Splits, teacher labels and student predictions from Mikan's Banking77 experiment
 |---|---|---|---|---|
 {table}
 
+Adapters trained on this data:
+
+{models_list(user, list(MODELS.values()))}
+
 Derived from Banking77 (PolyAI, CC-BY-4.0): Casanueva et al., 2020, "Efficient Intent Detection with Dual Sentence Encoders".
 """
 
@@ -171,7 +204,7 @@ def stage(user: str) -> None:
         for f in (RUNS / run).glob("*.json*"):
             shutil.copy(f, out / f.name)
     shutil.copy(SUMMARY, d / "summary.json")
-    (d / "README.md").write_text(dataset_card(summary["runs"], summary["teacher_accuracy"]))
+    (d / "README.md").write_text(dataset_card(user, summary["runs"], summary["teacher_accuracy"]))
     print(f"staged {len(MODELS)} models and 1 dataset in {STAGE}/")
 
 
@@ -185,7 +218,7 @@ MASSIVE_PILOTS = {  # pilot name -> run dir (same 300 val items each)
 }
 
 
-def massive_card(teacher: dict[str, float], pilots: dict[str, float]) -> str:
+def massive_card(user: str, teacher: dict[str, float], pilots: dict[str, float]) -> str:
     rows = "\n".join(f"| {k} | {pct(v)}% |" for k, v in pilots.items())
     return f"""---
 license: cc-by-4.0
@@ -225,6 +258,10 @@ request into `{{"intent", "slots": [{{"type", "value"}}]}}` (60 intents, 55 slot
 | Prompt | Exact frame match |
 |---|---|
 {rows}
+
+Adapters trained on this data:
+
+{models_list(user, list(MASSIVE_MODELS.values()))}
 
 Derived from MASSIVE v1.1 (Amazon, CC-BY-4.0): FitzGerald et al., 2022, "MASSIVE: A 1M-Example Multilingual
 Natural Language Understanding Dataset with 51 Typologically-Diverse Languages". Annotator ids were dropped.
@@ -274,14 +311,16 @@ tags:
 - grpo
 - semantic-parsing
 - slot-filling
----
+{model_index(repo, 'text-generation', 'Semantic parsing (intent and slots)', 'MASSIVE en-US', 'AmazonScience/massive',
+             'test', 'exact_match', 'Exact frame match', row['golden_accuracy'], config='en-US')}---
 
 # {base.split('/')[-1]} LoRA for MASSIVE en-US frames{' (SFT + GRPO)' if grpo else ''}
 
 LoRA adapter for `{base}` that parses a voice-assistant request into a JSON frame
 `{{"intent": ..., "slots": [{{"type": ..., "value": ...}}]}}` (60 intents, 55 slot types), trained on {labels}.
 Part of [Mikan]({CODE_URL}), a pipeline that distils a large model's behaviour on one narrow task into a small model and tests
-non-inferiority with a pre-registered margin.
+non-inferiority with a pre-registered margin. Documentation: [docs]({DOCS_URL}).
+Training data and predictions: [`{user}/{MASSIVE_DATASET}`](https://huggingface.co/datasets/{user}/{MASSIVE_DATASET}).
 
 ## Results (MASSIVE en-US test split, 2,974 items, ground-truth frames)
 
@@ -335,7 +374,7 @@ def stage_massive_models(user: str) -> None:
     print(f"staged {len(MASSIVE_MODELS)} MASSIVE adapters in {STAGE}/")
 
 
-def stage_massive() -> None:
+def stage_massive(user: str) -> None:
     d = STAGE / MASSIVE_DATASET
     if d.exists():
         shutil.rmtree(d)
@@ -363,11 +402,11 @@ def stage_massive() -> None:
             for f in (MASSIVE_RUNS / run).glob("*.json*"):
                 shutil.copy(f, out / f.name)
         shutil.copy(MASSIVE_SUMMARY, d / "summary.json")
-    (d / "README.md").write_text(massive_card(teacher, pilots))
+    (d / "README.md").write_text(massive_card(user, teacher, pilots))
     print(f"staged {d}/")
 
 
-def upload(user: str, task: str = "banking77", allow_public: bool = False) -> None:
+def upload(user: str, task: str = "banking77", allow_public: bool = False, cards_only: bool = False) -> None:
     from huggingface_hub import HfApi
 
     api = HfApi()
@@ -381,7 +420,12 @@ def upload(user: str, task: str = "banking77", allow_public: bool = False) -> No
         private = api.repo_info(rid, repo_type=kind).private
         if not private and not allow_public:
             raise SystemExit(f"{rid} is public; pass --allow-public to update it")
-        api.upload_folder(repo_id=rid, repo_type=kind, folder_path=STAGE / repo, commit_message=f"Update Mikan {task} artifacts")
+        if cards_only:
+            api.upload_file(path_or_fileobj=STAGE / repo / "README.md", path_in_repo="README.md", repo_id=rid,
+                            repo_type=kind, commit_message="Update card")
+        else:
+            api.upload_folder(repo_id=rid, repo_type=kind, folder_path=STAGE / repo,
+                              commit_message=f"Update Mikan {task} artifacts")
         print(f"uploaded https://huggingface.co/{'datasets/' if kind == 'dataset' else ''}{rid} ({'private' if private else 'public'})")
 
 
@@ -391,13 +435,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--namespace", default=NAMESPACE, help="HF organization or user that owns the repos")
     p.add_argument("--allow-public", action="store_true", help="allow uploading into repos that are already public")
     p.add_argument("--task", choices=["banking77", "massive"], default="banking77")
+    p.add_argument("--cards-only", action="store_true", help="upload only README.md (the card) to each repo")
     args = p.parse_args(argv)
     user = args.namespace
     if args.cmd == "upload":
-        upload(user, args.task, args.allow_public)
+        upload(user, args.task, args.allow_public, args.cards_only)
     elif args.task == "massive":
         stage_massive_models(user)
-        stage_massive()
+        stage_massive(user)
     else:
         stage(user)
     return 0
