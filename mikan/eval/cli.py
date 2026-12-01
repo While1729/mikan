@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 
 from ..tasks import TaskConfig
@@ -33,14 +34,36 @@ def _cmd_report(args: argparse.Namespace) -> int:
 
 def _cmd_power(args: argparse.Namespace) -> int:
     d, delta, td = args.disagreement, args.delta, args.true_diff
+    analytic = analytic_power(args.n, d, delta, td, args.confidence)
+    simulated = simulated_power(args.n, d, delta, td, args.confidence, args.sims, args.seed)
+    margin = min_detectable_margin(args.n, d, args.target_power, args.confidence)
+    # required_n only exists when the margin clears the assumed gap; below that the test
+    # cannot pass reliably at any n, so the field is null rather than raising.
+    need = required_n(d, delta, td, args.target_power, args.confidence) if delta > td else None
+
+    if args.json:
+        print(json.dumps({
+            "n": args.n,
+            "disagreement": d,
+            "delta": delta,
+            "true_diff": td,
+            "confidence": args.confidence,
+            "target_power": args.target_power,
+            "sims": args.sims,
+            "seed": args.seed,
+            "analytic_power": analytic,
+            "simulated_power": simulated,
+            "min_detectable_margin": margin,
+            "required_n": need,
+        }, indent=2, sort_keys=True))
+        return 0
+
     print(f"n = {args.n}, disagreement = {d:.4f}, delta = {delta:.4f}, true diff = {td:.4f}")
-    print(f"  analytic power : {analytic_power(args.n, d, delta, td, args.confidence):.4f}")
-    print(f"  simulated power: {simulated_power(args.n, d, delta, td, args.confidence, args.sims, args.seed):.4f}")
-    print(f"  min detectable margin at {args.target_power:.0%} power (true diff 0): "
-          f"{min_detectable_margin(args.n, d, args.target_power, args.confidence):.4f}")
-    if delta > td:
-        print(f"  required n for {args.target_power:.0%} power: "
-              f"{required_n(d, delta, td, args.target_power, args.confidence)}")
+    print(f"  analytic power : {analytic:.4f}")
+    print(f"  simulated power: {simulated:.4f}")
+    print(f"  min detectable margin at {args.target_power:.0%} power (true diff 0): {margin:.4f}")
+    if need is not None:
+        print(f"  required n for {args.target_power:.0%} power: {need}")
     return 0
 
 
@@ -82,6 +105,8 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--target-power", type=float, default=0.8)
     w.add_argument("--sims", type=int, default=20_000)
     w.add_argument("--seed", type=int, default=0)
+    w.add_argument("--json", action="store_true",
+                   help="print one JSON object with the inputs and every computed value")
     w.set_defaults(func=_cmd_power)
 
     s = sub.add_parser("selfcheck", help="self-check on synthetic students with known gaps")
