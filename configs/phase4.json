@@ -1,0 +1,72 @@
+{
+  "_comment": "Phase 4 plan, fixed before any quantized model predicts golden. Pass/fail uses each task's pre-registered delta (tasks/*.yaml) against the cached teacher golden predictions.",
+  "students": {
+    "banking77-qwen3-0.6b": {
+      "task": "banking77",
+      "base": "Qwen/Qwen3-0.6B",
+      "adapter": "mikan-research/banking77-qwen3-0.6b-lora",
+      "revision": "47209fa3e283de94d4a77fa2de1fc844da1a5903",
+      "original_run": "runs/kaggle/mikan-sft-phase2/runs/sft-qwen3-0.6b-teacher-full"
+    },
+    "massive-qwen3-0.6b-grpo": {
+      "task": "massive",
+      "base": "Qwen/Qwen3-0.6B",
+      "adapter": "mikan-research/massive-qwen3-0.6b-grpo-lora",
+      "revision": "6663ebd52419da266268230c2f9aa04fc68986a3",
+      "original_run": "runs/phase3/grpo-massive-0.6b-from-full"
+    },
+    "massive-qwen3-1.7b-grpo": {
+      "task": "massive",
+      "base": "Qwen/Qwen3-1.7B",
+      "adapter": "mikan-research/massive-qwen3-1.7b-grpo-lora",
+      "revision": "c5d7cdb83576a3af9cb4df997a33ada3d7aadf09",
+      "original_run": "runs/phase3/grpo-massive-1.7b-from-full"
+    }
+  },
+  "tasks": {
+    "banking77": {
+      "data": "data/banking77",
+      "config": "tasks/banking77.yaml",
+      "teacher_run": "runs/teacher-qwen3-30b-a3b-instruct-2507-fp8-10shot",
+      "teacher": {"model": "Qwen/Qwen3-30B-A3B-Instruct-2507-FP8", "prompt": "fixed", "shots": 10, "dtype": "auto"}
+    },
+    "massive": {
+      "data": "data/massive",
+      "config": "tasks/massive.yaml",
+      "teacher_run": "runs/massive-teacher-knn8",
+      "teacher": {"model": "JunHowie/Qwen3-30B-A3B-Instruct-2507-GPTQ-Int4", "prompt": "retrieved", "k": 8, "dtype": "float16"}
+    }
+  },
+  "quantization": {
+    "library": "llmcompressor==0.8.1 (compressed-tensors 0.12.2, the version vLLM 0.13 reads)",
+    "method": "GPTQ",
+    "scheme": "W4A16",
+    "group_size": 128,
+    "ignore": ["lm_head"],
+    "merge": "LoRA merged into the bf16 base with peft merge_and_unload before quantizing",
+    "calibration": {"split": "train", "targets": "teacher", "n": 512, "seed": 0, "max_seq_len": 256,
+                    "format": "student chat prompt (thinking off) + teacher target + <|im_end|>"}
+  },
+  "evaluation": {
+    "engine": "vLLM 0.13.0 offline, greedy",
+    "decision_variant": "w4a16",
+    "variants": {
+      "w4a16": "quantized, constrained decoding (label choice / frame JSON schema): the served system; val, then golden once",
+      "w4a16-free": "quantized, unconstrained: diagnostic, val only",
+      "bf16": "merged unquantized model in vLLM, constrained: diagnostic that separates the quantization loss from the engine change; val and golden"
+    },
+    "max_tokens": {"labels": 24, "frames": 96},
+    "comparisons": ["w4a16 vs teacher (decision, task delta)", "w4a16 vs original adapter golden predictions", "bf16 vs original adapter"]
+  },
+  "benchmark": {
+    "server": "vllm serve (OpenAI-compatible), prefix caching, CUDA graphs, --generation-config vllm, called on localhost",
+    "gpus": {"student": "L4", "teacher": "L40S"},
+    "inputs": "val items in disjoint ranges (warmup, then each pass), so no pass reuses another's cached prompts",
+    "warmup": 16,
+    "latency_pass": {"concurrency": 1, "n": 200},
+    "throughput_pass": {"concurrency": 64, "n": 768},
+    "rates_usd_per_hour_checked_2026_12_01": {"L4": 0.80, "L40S": 1.95, "cpu_core": 0.0473, "memory_gib": 0.008},
+    "containers": {"L4": {"cpu": 4, "memory_gib": 16}, "L40S": {"cpu": 8, "memory_gib": 32}},
+    "cost_per_1k_calls": "container $/hour x throughput-pass wall time / calls x 1000 (excludes start-up)"
+  }
+}
