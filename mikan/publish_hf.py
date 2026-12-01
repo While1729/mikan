@@ -198,9 +198,11 @@ def quant_card(user: str, name: str) -> str:
         n_invalid = round((1 - o["b_valid"]) * p["n"])
         validity = (f" Valid frames {100 * o['b_valid']:.2f}%: decoding was constrained to the frame JSON schema, but "
                     f"{n_invalid} output{'s' if n_invalid != 1 else ''} still used an intent or slot type outside "
-                    "it, because xgrammar (vLLM's default grammar backend) compiles some string enums into a "
-                    "grammar that also accepts crossed values (for example `takeaway_addcontact` from "
-                    "`email_addcontact` and `takeaway_query`). Such outputs count as wrong; validate before use.")
+                    "it, because the xgrammar version in vLLM 0.13 (vLLM's default grammar backend) also accepts "
+                    "crossed values for some string enums (for example `takeaway_addcontact` from "
+                    "`email_addcontact` and `takeaway_query`). Such outputs count as wrong. This is xgrammar issue "
+                    "[#618](https://github.com/mlc-ai/xgrammar/issues/618), fixed in xgrammar 0.2.1, which vLLM "
+                    "requires from 0.24; on older versions, validate outputs before use.")
     tags = ["semantic-parsing", "slot-filling", "massive"] if frames else ["intent-classification", "banking77"]
     tag_lines = "\n".join(f"- {x}" for x in ["distillation", "gptq", "w4a16", "compressed-tensors", "vllm", *tags])
     mi = model_index(repo, "text-generation" if frames else "text-classification",
