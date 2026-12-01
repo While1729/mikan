@@ -5,6 +5,9 @@
     uv run --with huggingface_hub python -m mikan.publish_hf stage --task massive   # MASSIVE adapters + dataset
     uv run --with huggingface_hub python -m mikan.publish_hf upload --task massive
     uv run --with huggingface_hub python -m mikan.publish_hf upload --cards-only --allow-public   # cards only
+    uv run --with huggingface_hub python -m mikan.publish_hf stage --task all   # everything, incl. 4-bit models
+    uv run --with huggingface_hub python -m mikan.publish_hf upload --task quantized        # 4-bit model repos
+    uv run --with huggingface_hub python -m mikan.publish_hf upload --task quantized-data --allow-public
 
 ``stage`` copies each kept adapter plus its run metadata into ``build/hf/<repo>/`` and
 writes a model card; the dataset repo gets the splits, teacher labels and every student
@@ -72,6 +75,253 @@ def models_list(user: str, repos: list[str]) -> str:
     return "\n".join(f"- [`{user}/{r}`](https://huggingface.co/{user}/{r})" for r in repos)
 
 
+# Phase 4: merged + 4-bit (GPTQ W4A16) students, served with vLLM. Plan in configs/phase4.json.
+QUANT = REPO / "build" / "quant"  # downloaded from the mikan-models Modal Volume
+PHASE4_RUNS = REPO / "runs" / "phase4"
+PHASE4_REPORTS = REPO / "reports" / "phase4"
+QUANT_MODELS = {  # Phase 4 student name -> repo name
+    "banking77-qwen3-0.6b": "banking77-qwen3-0.6b-w4a16",
+    "massive-qwen3-0.6b-grpo": "massive-qwen3-0.6b-grpo-w4a16",
+    "massive-qwen3-1.7b-grpo": "massive-qwen3-1.7b-grpo-w4a16",
+}
+QUANT_FILES = ["config.json", "generation_config.json", "model.safetensors", "recipe.yaml", "tokenizer.json",
+               "tokenizer_config.json", "chat_template.jinja", "special_tokens_map.json", "added_tokens.json",
+               "vocab.json", "merges.txt"]
+
+
+def _phase4_config() -> dict:
+    return json.loads((REPO / "configs" / "phase4.json").read_text())
+
+
+def quantized_of(adapter_repo: str) -> str | None:
+    """The 4-bit repo built from an adapter repo, if any (for a link on the adapter's card)."""
+    for name, s in _phase4_config()["students"].items():
+        if s["adapter"].split("/")[-1] == adapter_repo:
+            return QUANT_MODELS[name]
+    return None
+
+
+def quantized_line(user: str, adapter_repo: str) -> str:
+    q = quantized_of(adapter_repo)
+    if not q:
+        return ""
+    return (f"A merged 4-bit version for vLLM, evaluated on the same test split, is "
+            f"[`{user}/{q}`](https://huggingface.co/{user}/{q}).\n")
+
+
+def quantized_dataset_section(user: str, task: str) -> str:
+    repos = [QUANT_MODELS[n] for n, s in _phase4_config()["students"].items() if s["task"] == task]
+    return ("\nMerged 4-bit versions of some adapters (predictions in `quantized/<repo>/`: val and golden predictions "
+            "of the 4-bit model and of the merged unquantized model, the quantization record, and the serving "
+            "benchmark):\n\n" + models_list(user, repos) + "\n")
+
+
+def _phase4(name: str) -> dict:
+    cfg = _phase4_config()
+    s = cfg["students"][name]
+    rows = {r["comparison"]: r for r in json.loads((PHASE4_REPORTS / "golden_summary.json").read_text())
+            if r["student"] == name}
+    vs_orig = json.loads((PHASE4_REPORTS / f"{name}-w4a16-vs-original" / "report.json").read_text())
+
+    def bench(tag: str) -> dict:
+        return {p["name"]: p for p in json.loads((PHASE4_RUNS / "bench" / tag / "summary.json").read_text())["passes"]}
+
+    return {"cfg": cfg, "student": s, "teacher": rows["w4a16-vs-teacher"], "orig": rows["w4a16-vs-original"],
+            "mcnemar_p": vs_orig["mcnemar"]["p_exact"], "n": vs_orig["n_items"],
+            "quant": json.loads((PHASE4_RUNS / "quantize" / f"{name}.json").read_text()),
+            "bench_student": bench(f"student-{name}"), "bench_teacher": bench(f"teacher-{s['task']}")}
+
+
+LABELS_USAGE = '''```bash
+vllm serve REPO --max-model-len 1024
+```
+
+```python
+from huggingface_hub import hf_hub_download
+from openai import OpenAI
+
+labels = open(hf_hub_download("USER/banking77-distill", "banking77/labels.txt", repo_type="dataset")).read().split()
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="none")
+r = client.chat.completions.create(
+    model="REPO", temperature=0, max_tokens=24,
+    messages=[{"role": "system", "content": "SYSTEM"},
+              {"role": "user", "content": "I still have not received my new card"}],
+    extra_body={"structured_outputs": {"choice": labels}, "chat_template_kwargs": {"enable_thinking": False}})
+print(r.choices[0].message.content)
+```'''
+
+FRAMES_USAGE = '''```bash
+vllm serve REPO --max-model-len 1024
+```
+
+```python
+from huggingface_hub import hf_hub_download
+from openai import OpenAI
+
+def read(name):
+    return open(hf_hub_download("USER/massive-distill", f"massive/{name}", repo_type="dataset")).read().split()
+
+slot = {"type": "object", "required": ["type", "value"], "additionalProperties": False,
+        "properties": {"type": {"type": "string", "enum": read("slot_types.txt")},
+                       "value": {"type": "string", "minLength": 1}}}
+schema = {"type": "object", "required": ["intent", "slots"], "additionalProperties": False,
+          "properties": {"intent": {"type": "string", "enum": read("intents.txt")},
+                         "slots": {"type": "array", "items": slot}}}
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="none")
+r = client.chat.completions.create(
+    model="REPO", temperature=0, max_tokens=96,
+    messages=[{"role": "system", "content": "SYSTEM"},
+              {"role": "user", "content": "wake me up at nine am on friday"}],
+    extra_body={"structured_outputs": {"json": schema}, "chat_template_kwargs": {"enable_thinking": False}})
+print(r.choices[0].message.content)
+```'''
+
+
+def quant_card(user: str, name: str) -> str:
+    p = _phase4(name)
+    s, t, o, q = p["student"], p["teacher"], p["orig"], p["quant"]
+    repo, adapter, base = QUANT_MODELS[name], s["adapter"], s["base"]
+    frames = s["task"] == "massive"
+    teacher_desc = ("Qwen3-30B-A3B-Instruct-2507, 4-bit GPTQ, 8 retrieved examples" if frames
+                    else "Qwen3-30B-A3B-Instruct-2507-FP8, 10-shot")
+    metric = "Exact frame match" if frames else "Accuracy"
+    delta = 3 if frames else 2
+    dataset = MASSIVE_DATASET if frames else DATASET
+    test = (f"MASSIVE en-US test split, {p['n']:,} items, ground-truth frames" if frames
+            else f"Banking77 test split, {p['n']:,} items, ground truth")
+    bs, bt = p["bench_student"], p["bench_teacher"]
+    tcfg = p["cfg"]["tasks"][s["task"]]["teacher"]
+    usage = (FRAMES_USAGE if frames else LABELS_USAGE).replace("REPO", f"{user}/{repo}").replace("USER", user) \
+        .replace("SYSTEM", STUDENT_FRAMES_SYSTEM if frames else STUDENT_SYSTEM)
+    validity = ""
+    if frames:
+        n_invalid = round((1 - o["b_valid"]) * p["n"])
+        validity = (f" Valid frames {100 * o['b_valid']:.2f}%: decoding was constrained to the frame JSON schema, but "
+                    f"{n_invalid} output{'s' if n_invalid != 1 else ''} still used an intent or slot type outside "
+                    "it, because xgrammar (vLLM's default grammar backend) compiles some string enums into a "
+                    "grammar that also accepts crossed values (for example `takeaway_addcontact` from "
+                    "`email_addcontact` and `takeaway_query`). Such outputs count as wrong; validate before use.")
+    tags = ["semantic-parsing", "slot-filling", "massive"] if frames else ["intent-classification", "banking77"]
+    tag_lines = "\n".join(f"- {x}" for x in ["distillation", "gptq", "w4a16", "compressed-tensors", "vllm", *tags])
+    mi = model_index(repo, "text-generation" if frames else "text-classification",
+                     "Semantic parsing (intent and slots)" if frames else "Intent classification",
+                     "MASSIVE en-US" if frames else "Banking77",
+                     "AmazonScience/massive" if frames else "PolyAI/banking77", "test",
+                     "exact_match" if frames else "accuracy", metric, o["b_score"],
+                     config="en-US" if frames else None)
+    return f"""---
+base_model: {base}
+base_model_relation: finetune
+library_name: transformers
+license: apache-2.0
+datasets:
+- {'AmazonScience/massive' if frames else 'PolyAI/banking77'}
+- {user}/{dataset}
+pipeline_tag: text-generation
+tags:
+{tag_lines}
+{mi}---
+
+# {base.split('/')[-1]} {'MASSIVE en-US frame parser' if frames else 'Banking77 intent classifier'}, 4-bit (W4A16)
+
+The LoRA adapter [`{adapter}`](https://huggingface.co/{adapter}) merged into `{base}` and quantized to 4-bit weights
+(GPTQ, W4A16, group size 128) in compressed-tensors format, for serving with vLLM. Part of [Mikan]({CODE_URL}), a
+pipeline that distils a large model's behaviour on one narrow task into a small model and tests non-inferiority with
+a pre-registered margin. Documentation: [docs]({DOCS_URL}). Data and predictions:
+[`{user}/{dataset}`](https://huggingface.co/datasets/{user}/{dataset}).
+
+## Results ({test})
+
+| | {metric} |
+|---|---|
+| This model (4-bit, vLLM, constrained decoding) | {pct(o['b_score'])}% |
+| Unquantized adapter | {pct(o['a_score'])}% |
+| Teacher ({teacher_desc}) | {pct(t['a_score'])}% |
+
+Gap (teacher - this model): {pct(t['diff_a_minus_b'])} points, 95% paired bootstrap CI [{pct(t['ci'][0])}, {pct(t['ci'][1])}].
+Non-inferiority margin {delta} points: **{t['decision']}**. Cost of quantization (unquantized adapter - this model):
+{pct(o['diff_a_minus_b'])} points [{pct(o['ci'][0])}, {pct(o['ci'][1])}], McNemar p = {p['mcnemar_p']:.2g}.{validity}
+The quantization recipe and the decision rule were fixed before the test split was predicted, once; see
+`configs/phase4.json` in the repository.
+
+## Serving
+
+Measured with `vllm serve` (vLLM 0.13) on one GPU on Modal, with validation inputs. Cost is Modal's hourly rate for
+the container (GPU, CPU and memory) times the time to answer 768 requests at 64 concurrent, excluding start-up.
+
+| | GPU | Latency p50 / p95, one request at a time | Requests per second, 64 concurrent | $ per 1,000 calls |
+|---|---|---|---|---|
+| This model | L4 | {bs['latency']['latency_p50_ms']:.0f} / {bs['latency']['latency_p95_ms']:.0f} ms | {bs['throughput']['requests_per_second']:.0f} | {bs['throughput']['usd_per_1k_calls_container']:.4f} |
+| Teacher (`{tcfg['model']}`) | L40S | {bt['latency']['latency_p50_ms']:.0f} / {bt['latency']['latency_p95_ms']:.0f} ms | {bt['throughput']['requests_per_second']:.0f} | {bt['throughput']['usd_per_1k_calls_container']:.4f} |
+
+The teacher's prompt is {bt['throughput']['prompt_tokens_mean']:,.0f} tokens on average ({'retrieved examples per request' if frames else 'a shared prefix of labels and examples, cached'}); this model's is {bs['throughput']['prompt_tokens_mean']:.0f}.
+
+## Usage
+
+The prompt is a short system message with no {'intent or slot lists' if frames else 'label list'}; thinking is off.
+Decoding is constrained to {'the frame JSON schema' if frames else 'the 77 labels'}, as in the evaluation.
+
+{usage}
+
+## Quantization
+
+LoRA merged into the bf16 base with PEFT `merge_and_unload`, then GPTQ W4A16 (group size 128, `lm_head` kept in
+bf16) with llm-compressor {q['versions']['llmcompressor']} (compressed-tensors {q['versions']['compressed-tensors']}). Calibration: {q['n_calibration']} training
+items in the training format (the student prompt plus the teacher's {'frame' if frames else 'label'}), never validation or test
+items. Weights: {q['bf16_bytes'] / 1e9:.2f} GB in bf16, {q['w4a16_bytes'] / 1e9:.2f} GB quantized (the embedding matrix stays bf16).
+`recipe.yaml` is the llm-compressor recipe.
+
+{'MASSIVE (Amazon, CC-BY-4.0): FitzGerald et al., 2022, "MASSIVE: A 1M-Example Multilingual Natural Language Understanding Dataset with 51 Typologically-Diverse Languages".' if frames else 'Banking77 (PolyAI, CC-BY-4.0): Casanueva et al., 2020, "Efficient Intent Detection with Dual Sentence Encoders".'}
+"""
+
+
+def _link_or_copy(src: Path, dst: Path) -> None:
+    try:
+        dst.hardlink_to(src)
+    except OSError:
+        shutil.copy(src, dst)
+
+
+def stage_quantized(user: str) -> None:
+    """Stage the 4-bit repos and the ``quantized/`` folders of both datasets. Run after the other stages."""
+    cfg = _phase4_config()
+    for name, repo in QUANT_MODELS.items():
+        d, src = STAGE / repo, QUANT / f"{name}-w4a16"
+        if d.exists():
+            shutil.rmtree(d)
+        d.mkdir(parents=True)
+        for f in QUANT_FILES:
+            if (src / f).exists() and f != "tokenizer.json":
+                _link_or_copy(src / f, d / f)
+        # Calibration tokenized with truncation at 256, which the saved tokenizer.json kept. Publish the
+        # adapter's own tokenizer.json instead, after checking that truncation is the only difference.
+        adapter_tok = STAGE / cfg["students"][name]["adapter"].split("/")[-1] / "tokenizer.json"
+        a, b = json.loads((src / "tokenizer.json").read_text()), json.loads(adapter_tok.read_text())
+        if {**a, "truncation": None} != b:
+            raise SystemExit(f"{name}: tokenizer.json differs from the adapter's beyond truncation")
+        shutil.copy(adapter_tok, d / "tokenizer.json")
+        missing = [f for f in ("config.json", "model.safetensors", "tokenizer.json", "chat_template.jinja")
+                   if not (d / f).exists()]
+        if missing:
+            raise SystemExit(f"{src} lacks {missing}; download it from the mikan-models Volume first")
+        (d / "README.md").write_text(quant_card(user, name))
+        dataset = MASSIVE_DATASET if cfg["students"][name]["task"] == "massive" else DATASET
+        out = STAGE / dataset / "quantized" / repo
+        if out.exists():
+            shutil.rmtree(out)
+        out.mkdir(parents=True)
+        for variant in ("w4a16", "bf16"):
+            for f in (PHASE4_RUNS / f"{name}-{variant}").glob("[vg]*_*.json*"):  # val/golden preds and meta
+                if f.name.startswith(("val_", "golden_")):
+                    shutil.copy(f, out / f"{variant}_{f.name}")
+        shutil.copy(PHASE4_RUNS / "quantize" / f"{name}.json", out / "quantize.json")
+        shutil.copy(PHASE4_RUNS / "bench" / f"student-{name}" / "summary.json", out / "serving_benchmark.json")
+    for task, dataset in (("banking77", DATASET), ("massive", MASSIVE_DATASET)):
+        shutil.copy(PHASE4_RUNS / "bench" / f"teacher-{task}" / "summary.json",
+                    STAGE / dataset / "quantized" / "teacher_serving_benchmark.json")
+    print(f"staged {len(QUANT_MODELS)} quantized models in {STAGE}/")
+
+
 def model_card(user: str, row: dict, teacher_acc: float) -> str:
     meta = json.loads((RUNS / row["run"] / "meta.json").read_text())
     base = meta["model"]
@@ -99,7 +349,7 @@ LoRA adapter for `{base}`, trained on {meta['n_train']:,} Banking77 training mes
 Part of [Mikan]({CODE_URL}), a pipeline that distils a large model's behaviour on one narrow task into a small
 model and tests non-inferiority with a pre-registered margin. Documentation: [docs]({DOCS_URL}).
 Training data and predictions: [`{user}/{DATASET}`](https://huggingface.co/datasets/{user}/{DATASET}).
-
+{quantized_line(user, MODELS[row['run']])}
 ## Results (Banking77 test split, 3,080 items, ground truth)
 
 | | Accuracy |
@@ -174,7 +424,7 @@ Splits, teacher labels and student predictions from Mikan's Banking77 experiment
 Adapters trained on this data:
 
 {models_list(user, list(MODELS.values()))}
-
+{quantized_dataset_section(user, 'banking77')}
 Derived from Banking77 (PolyAI, CC-BY-4.0): Casanueva et al., 2020, "Efficient Intent Detection with Dual Sentence Encoders".
 """
 
@@ -262,7 +512,7 @@ request into `{{"intent", "slots": [{{"type", "value"}}]}}` (60 intents, 55 slot
 Adapters trained on this data:
 
 {models_list(user, list(MASSIVE_MODELS.values()))}
-
+{quantized_dataset_section(user, 'massive')}
 Derived from MASSIVE v1.1 (Amazon, CC-BY-4.0): FitzGerald et al., 2022, "MASSIVE: A 1M-Example Multilingual
 Natural Language Understanding Dataset with 51 Typologically-Diverse Languages". Annotator ids were dropped.
 """
@@ -321,7 +571,7 @@ LoRA adapter for `{base}` that parses a voice-assistant request into a JSON fram
 Part of [Mikan]({CODE_URL}), a pipeline that distils a large model's behaviour on one narrow task into a small model and tests
 non-inferiority with a pre-registered margin. Documentation: [docs]({DOCS_URL}).
 Training data and predictions: [`{user}/{MASSIVE_DATASET}`](https://huggingface.co/datasets/{user}/{MASSIVE_DATASET}).
-
+{quantized_line(user, repo)}
 ## Results (MASSIVE en-US test split, 2,974 items, ground-truth frames)
 
 | | Exact frame match |
@@ -331,7 +581,7 @@ Training data and predictions: [`{user}/{MASSIVE_DATASET}`](https://huggingface.
 
 Gap (teacher - student): {pct(row['gap'])} points, 95% paired bootstrap CI [{pct(row['gap_low'])}, {pct(row['gap_high'])}].
 Non-inferiority margin 3 points: **{row['decision']}**. Valid frames {pct(row['validity'])}% (nearly all of the rest use an intent
-or slot type outside the schema, which constrained decoding removes). Exact match requires the intent and every
+or slot type outside the schema; constrained decoding removes almost all of them). Exact match requires the intent and every
 (slot type, value) pair to equal gold.
 
 ## Usage
@@ -410,7 +660,19 @@ def upload(user: str, task: str = "banking77", allow_public: bool = False, cards
     from huggingface_hub import HfApi
 
     api = HfApi()
-    if task == "massive":
+    if task == "quantized-data":  # add the quantized/ folder to both datasets, leaving the rest untouched
+        for dataset in (DATASET, MASSIVE_DATASET):
+            rid = f"{user}/{dataset}"
+            private = api.repo_info(rid, repo_type="dataset").private
+            if not private and not allow_public:
+                raise SystemExit(f"{rid} is public; pass --allow-public to update it")
+            api.upload_folder(repo_id=rid, repo_type="dataset", folder_path=STAGE / dataset / "quantized",
+                              path_in_repo="quantized", commit_message="Add 4-bit model predictions and benchmarks")
+            print(f"uploaded https://huggingface.co/datasets/{rid}/tree/main/quantized")
+        return
+    if task == "quantized":
+        targets = [(repo, "model") for repo in QUANT_MODELS.values()]
+    elif task == "massive":
         targets = [(repo, "model") for repo in MASSIVE_MODELS.values()] + [(MASSIVE_DATASET, "dataset")]
     else:
         targets = [(repo, "model") for repo in MODELS.values()] + [(DATASET, "dataset")]
@@ -434,12 +696,20 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("cmd", choices=["stage", "upload"])
     p.add_argument("--namespace", default=NAMESPACE, help="HF organization or user that owns the repos")
     p.add_argument("--allow-public", action="store_true", help="allow uploading into repos that are already public")
-    p.add_argument("--task", choices=["banking77", "massive"], default="banking77")
+    p.add_argument("--task", choices=["banking77", "massive", "quantized", "quantized-data", "all"],
+                   default="banking77", help="stage: use 'all' (quantized cards need both datasets staged)")
     p.add_argument("--cards-only", action="store_true", help="upload only README.md (the card) to each repo")
     args = p.parse_args(argv)
     user = args.namespace
     if args.cmd == "upload":
+        if args.task == "all":
+            raise SystemExit("upload one task at a time")
         upload(user, args.task, args.allow_public, args.cards_only)
+    elif args.task == "all":
+        stage(user)
+        stage_massive_models(user)
+        stage_massive(user)
+        stage_quantized(user)
     elif args.task == "massive":
         stage_massive_models(user)
         stage_massive(user)
